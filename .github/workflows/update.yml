@@ -17,11 +17,188 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
-      - run: pip install -r requirements.txt
-      - run: python fetch_news.py
-      - name: Commit data
+      - name: Build and update everything
+        run: |
+          pip install feedparser
+          mkdir -p data
+          [ -f watchlist.json ] || echo '[{"name":"Reliance Industries","symbol":"RELIANCE"},{"name":"HDFC Bank","symbol":"HDFCBANK"},{"name":"Tata Motors","symbol":"TATAMOTORS"}]' > watchlist.json
+          cat > fetch_news.py <<'PYEOF'
+          """Fetches market news from RSS feeds and stores it as JSON.
+          General news: kept for 24h. Watchlist stock news: kept forever."""
+          import json, time, calendar, datetime as dt, urllib.parse, pathlib
+          import feedparser
+
+          ROOT = pathlib.Path(__file__).parent
+          DATA = ROOT / "data"
+          UA = "Mozilla/5.0 (compatible; PersonalNewsReader/1.0)"
+
+          # (source, category, url). Categories: markets / macro / geo
+          GENERAL_FEEDS = [
+              ("Moneycontrol", "markets", "https://www.moneycontrol.com/rss/latestnews.xml"),
+              ("Moneycontrol", "markets", "https://www.moneycontrol.com/rss/marketreports.xml"),
+              ("Moneycontrol", "macro",   "https://www.moneycontrol.com/rss/economy.xml"),
+              ("Economic Times", "markets", "https://economictimes.indiatimes.com/markets/rssfeeds/1977021501.cms"),
+              ("Economic Times", "macro",   "https://economictimes.indiatimes.com/news/economy/rssfeeds/1373380680.cms"),
+              ("Mint", "markets", "https://www.livemint.com/rss/markets"),
+              ("Mint", "macro",   "https://www.livemint.com/rss/economy"),
+              ("Times of India", "macro", "https://timesofindia.indiatimes.com/rssfeeds/1898055.cms"),
+              ("Times of India", "geo",   "https://timesofindia.indiatimes.com/rssfeeds/296589292.cms"),
+              ("Yahoo Finance", "markets", "https://finance.yahoo.com/news/rssindex"),
+              ("BBC", "macro", "http://feeds.bbci.co.uk/news/business/rss.xml"),
+              ("BBC", "geo",   "http://feeds.bbci.co.uk/news/world/rss.xml"),
+              ("Google News", "geo",   "https://news.google.com/rss/search?q=geopolitics+OR+war+OR+sanctions+OR+%22trade+war%22&hl=en-IN&gl=IN&ceid=IN:en"),
+              ("Google News", "macro", "https://news.google.com/rss/search?q=RBI+OR+inflation+OR+%22Federal+Reserve%22+OR+crude+oil+OR+rupee&hl=en-IN&gl=IN&ceid=IN:en"),
+          ]
+
+          def parse(url):
+              try:
+                  return feedparser.parse(url, agent=UA).entries
+              except Exception as e:
+                  print("feed failed", url, e)
+                  return []
+
+          def ts(entry):
+              t = entry.get("published_parsed") or entry.get("updated_parsed")
+              return calendar.timegm(t) if t else int(time.time())
+
+          def item(entry, source, category):
+              src = source
+              # Google News titles end with " - Publisher"
+              if source.startswith("Google News") and entry.get("source", {}).get("title"):
+                  src = f"Google News · {entry['source']['title']}"
+              return {
+                  "title": entry.get("title", "").strip(),
+                  "link": entry.get("link", ""),
+                  "source": src,
+                  "category": category,
+                  "ts": ts(entry),
+                  "summary": "",
+              }
+
+          def load(path, default):
+              try:
+                  return json.loads(path.read_text())
+              except Exception:
+                  return default
+
+          def main():
+              DATA.mkdir(exist_ok=True)
+              now = int(time.time())
+              cutoff = now - 24 * 3600
+
+              # ---- General news (24h window)
+              news = {n["link"]: n for n in load(DATA / "news.json", [])}
+              for source, cat, url in GENERAL_FEEDS:
+                  for e in parse(url):
+                      it = item(e, source, cat)
+                      if it["title"] and it["link"]:
+                          news.setdefault(it["link"], it)
+              kept = sorted((n for n in news.values() if n["ts"] >= cutoff), key=lambda n: -n["ts"])
+              (DATA / "news.json").write_text(json.dumps(kept, ensure_ascii=False))
+
+              # ---- Watchlist stock news (kept forever)
+              watch = load(ROOT / "watchlist.json", [])
+              stocks = load(DATA / "stocks.json", {})
+              for s in watch:
+                  sym, name = s["symbol"].upper(), s["name"]
+                  existing = {n["link"]: n for n in stocks.get(sym, [])}
+                  q = urllib.parse.quote(f'"{name}" (stock OR shares OR results OR order OR board)')
+                  feeds = [
+                      ("Google News", f"https://news.google.com/rss/search?q={q}&hl=en-IN&gl=IN&ceid=IN:en"),
+                      ("Yahoo Finance", f"https://feeds.finance.yahoo.com/rss/2.0/headline?s={sym}.NS&region=IN&lang=en-IN"),
+                      ("Yahoo Finance", f"https://feeds.finance.yahoo.com/rss/2.0/headline?s={sym}.BO&region=IN&lang=en-IN"),
+                  ]
+                  for source, url in feeds:
+                      for e in parse(url):
+                          it = item(e, source, "stock")
+                          if it["title"] and it["link"]:
+                              existing.setdefault(it["link"], it)
+                  stocks[sym] = sorted(existing.values(), key=lambda n: -n["ts"])
+                  stocks[sym] = stocks[sym]
+              # keep data of removed stocks too (history is never deleted)
+              (DATA / "stocks.json").write_text(json.dumps(stocks, ensure_ascii=False))
+              (DATA / "meta.json").write_text(json.dumps({"updated": now}))
+              print(f"general={len(kept)} stocks={ {k: len(v) for k, v in stocks.items()} }")
+
+          if __name__ == "__main__":
+              main()
+
+          PYEOF
+          python fetch_news.py
+          cat > index.html <<'HTMLEOF'
+          <!doctype html>
+          <html lang="en"><head>
+          <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+          <title>Market Desk</title>
+          <style>
+          :root{--bg:#f6f6f3;--card:#fff;--ink:#1b1b18;--mute:#6d6d66;--line:#e3e3dc;--acc:#0b6b4f;--chip:#ecece5}
+          @media(prefers-color-scheme:dark){:root{--bg:#121311;--card:#1b1d1a;--ink:#ecece6;--mute:#9a9a92;--line:#2c2e2a;--acc:#4cc59b;--chip:#262925}}
+          *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.45 system-ui,-apple-system,Segoe UI,sans-serif}
+          header{position:sticky;top:0;background:var(--bg);border-bottom:1px solid var(--line);padding:12px 16px;z-index:5}
+          .top{display:flex;align-items:center;gap:12px;flex-wrap:wrap;max-width:900px;margin:auto}
+          h1{font-size:18px;margin:0;margin-right:auto}.upd{color:var(--mute);font-size:12px}
+          .tabs button,.chip{border:1px solid var(--line);background:var(--chip);color:var(--ink);padding:6px 12px;border-radius:99px;cursor:pointer;font:inherit;font-size:13px}
+          .tabs button.on,.chip.on{background:var(--acc);color:#fff;border-color:var(--acc)}
+          main{max-width:900px;margin:auto;padding:12px 16px 60px}
+          .bar{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0 14px;align-items:center}
+          input{flex:1;min-width:160px;padding:8px 12px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink);font:inherit}
+          .card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 14px;margin-bottom:8px}
+          .card a{color:var(--ink);text-decoration:none;font-weight:600}.card a:hover{color:var(--acc)}
+          .meta{color:var(--mute);font-size:12px;margin-top:4px;display:flex;gap:8px;flex-wrap:wrap}
+          .tag{background:var(--chip);padding:0 7px;border-radius:99px}
+          .empty{color:var(--mute);padding:30px 0;text-align:center}
+          .day{color:var(--mute);font-size:12px;text-transform:uppercase;letter-spacing:.05em;margin:16px 0 6px}
+          a.add{color:var(--acc);font-size:13px}
+          </style></head><body>
+          <header><div class="top"><h1>Market Desk</h1><span class="upd" id="upd"></span>
+          <div class="tabs"><button id="t1" class="on">Macro &amp; Geopolitics</button><button id="t2">My Watchlist</button></div></div></header>
+          <main>
+           <div id="v1"><div class="bar" id="cats1"></div><div class="bar"><input id="q1" placeholder="Search headlines…"></div><div id="list1"></div></div>
+           <div id="v2" hidden><div class="bar" id="chips2"></div>
+            <div class="bar"><input id="q2" placeholder="Search watchlist news…"><a class="add" id="addlink" target="_blank">+ Add / remove stocks</a></div><div id="list2"></div></div>
+          </main>
+          <script>
+          // >>> Set this to your GitHub repo, e.g. "yourname/market-news"
+          const REPO = "moryasandy66-jpg/market-news";
+          const CATS=[["all","All"],["macro","Macro / Economy"],["geo","Geopolitics"],["markets","Markets"]];
+          let news=[],stocks={},watch=[],cat="all",sym="ALL";
+          const $=id=>document.getElementById(id);
+          $("addlink").href=`https://github.com/${REPO}/edit/main/watchlist.json`;
+          const ist=t=>new Date(t*1000).toLocaleString("en-IN",{timeZone:"Asia/Kolkata",day:"2-digit",month:"short",hour:"2-digit",minute:"2-digit"});
+          const ago=t=>{const m=Math.max(0,Math.round((Date.now()/1000-t)/60));return m<60?m+"m ago":m<1440?Math.floor(m/60)+"h ago":Math.floor(m/1440)+"d ago"};
+          const esc=s=>s.replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+          function card(n,showSym){return `<div class="card"><a href="${esc(n.link)}" target="_blank" rel="noopener">${esc(n.title)}</a>
+          <div class="meta">${showSym?`<span class="tag">${showSym}</span>`:""}<span>${esc(n.source)}</span><span>${ago(n.ts)}</span><span>${ist(n.ts)} IST</span></div></div>`}
+          function render1(){const q=$("q1").value.toLowerCase();
+           const l=news.filter(n=>(cat==="all"||n.category===cat)&&n.title.toLowerCase().includes(q));
+           $("list1").innerHTML=l.length?l.map(n=>card(n)).join(""):'<div class="empty">No news yet. It appears after the first update run.</div>'}
+          function render2(){const q=$("q2").value.toLowerCase();let l=[];
+           for(const [s,arr] of Object.entries(stocks)){if(sym!=="ALL"&&s!==sym)continue;if(sym==="ALL"&&!watch.includes(s))continue;arr.forEach(n=>l.push([s,n]))}
+           l=l.filter(([s,n])=>n.title.toLowerCase().includes(q)).sort((a,b)=>b[1].ts-a[1].ts);
+           let out="",last="";for(const [s,n] of l){const d=new Date(n.ts*1000).toLocaleDateString("en-IN",{timeZone:"Asia/Kolkata",weekday:"short",day:"numeric",month:"short",year:"numeric"});
+            if(d!==last){out+=`<div class="day">${d}</div>`;last=d}out+=card(n,s)}
+           $("list2").innerHTML=out||'<div class="empty">No watchlist news yet.</div>'}
+          function chips(){$("cats1").innerHTML=CATS.map(([k,v])=>`<button class="chip ${k===cat?"on":""}" data-k="${k}">${v}</button>`).join("");
+           $("cats1").onclick=e=>{if(e.target.dataset.k){cat=e.target.dataset.k;chips();render1()}};
+           const items=[["ALL","All stocks"],...watch.map(s=>[s,s])];
+           $("chips2").innerHTML=items.map(([k,v])=>`<button class="chip ${k===sym?"on":""}" data-k="${k}">${v}</button>`).join("");
+           $("chips2").onclick=e=>{if(e.target.dataset.k){sym=e.target.dataset.k;chips();render2()}}}
+          async function load(){const b="?t="+Date.now();
+           try{[news,stocks,watch]=await Promise.all(["data/news.json","data/stocks.json","watchlist.json"].map(f=>fetch(f+b).then(r=>r.json())));
+            watch=watch.map(w=>w.symbol.toUpperCase());
+            const m=await fetch("data/meta.json"+b).then(r=>r.json()).catch(()=>null);
+            $("upd").textContent=m?"Updated "+ago(m.updated):"";}catch(e){$("upd").textContent="Load failed"}
+           chips();render1();render2()}
+          $("t1").onclick=()=>{$("v1").hidden=false;$("v2").hidden=true;$("t1").className="on";$("t2").className=""};
+          $("t2").onclick=()=>{$("v1").hidden=true;$("v2").hidden=false;$("t2").className="on";$("t1").className=""};
+          $("q1").oninput=render1;$("q2").oninput=render2;
+          load();setInterval(load,120000);
+          </script></body></html>
+
+          HTMLEOF
+      - name: Save results
         run: |
           git config user.name "news-bot"
           git config user.email "bot@users.noreply.github.com"
-          git add data
+          git add data index.html fetch_news.py watchlist.json
           git diff --staged --quiet || (git commit -m "update news" && git pull --rebase && git push)
